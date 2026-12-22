@@ -1,0 +1,73 @@
+app-id: org.xapp_project.Velocitty
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: velocitty
+rename-icon: velocitty
+copy-icon: true
+rename-desktop-file: org.x.velocitty.desktop
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Since it's a terminal emulator
+  - --filesystem=host
+  - --talk-name=org.freedesktop.Flatpak
+cleanup:
+  - /bin/xsi-replace-adwaita-symbolic
+  - /include
+  - /lib/pkgconfig
+  - /share/gir-1.0
+  - /share/glade
+modules:
+  # Common libraries for Xapp Project
+  - libxapp.yaml
+
+  # Required by: Velocitty.
+  - python3-setproctitle.yaml
+
+  # Required by: Velocitty.
+  - name: vte
+    buildsystem: meson
+    config-opts:
+      - -Dgtk3=false
+      - -Dvapi=false
+    cleanup:
+      - /bin/vte-2.91*
+      - /share/applications/org.gnome.Vte.App.*
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/vte/0.84/vte-0.84.3.tar.xz
+        sha256: eb3cfccf16d394956ab3f339115aa20b0c736ffbd279daf980a660deb70f985d
+        x-checker-data:
+          type: gnome
+          name: vte
+          stable-only: true
+
+  - name: Velocitty
+    buildsystem: meson
+    post-install:
+      - install -Dm644 ../org.xapp_project.Velocitty.metainfo.xml -t /app/share/metainfo/
+    license-files:
+      - LICENSES/GPL-3.0-or-later.txt
+    sources:
+      - type: git
+        url: https://github.com/xapp-project/velocitty.git
+        tag: 1.1.3
+        commit: 4ff0e1506575bb5f1fa5ce4a872e985c6f3d896d
+        x-checker-data:
+          is-main-source: true
+          type: git
+          tag-pattern: ^([\d.]+)$
+
+      # Use the Flatpak ID for D-Bus and the window
+      - type: patch
+        path: patches/velocity-fix-APP-ID.patch
+
+      # AI Slop :(
+      - type: patch
+        path: patches/velocitty-host-shell-v2.patch
+
+      - type: file
+        path: org.xapp_project.Velocitty.metainfo.xml

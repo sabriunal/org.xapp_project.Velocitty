@@ -1,0 +1,557 @@
+From c3026fe50aad517a1b2e4929b84c39e1d196573a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Sabri=20=C3=9Cnal?= <yakushabb@gmail.com>
+Date: Wed, 23 Dec 2026 01:10:25 +0300
+Subject: [PATCH] flatpak: Run the shells on the host
+
+In a Flatpak the shells ran inside the sandbox, without the programs, the
+network or the settings of the user.
+
+Start them with flatpak-spawn --host instead. The processes of the host
+can't be seen from the sandbox, so a small script on the host tells what
+runs in each terminal, for the state of the tabs, and ends the shells of
+closed tabs.
+
+This needs --talk-name=org.freedesktop.Flatpak. Without it, and outside of
+Flatpak, the shells are started as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ meson.build         |   1 +
+ velocitty/host.py   | 253 ++++++++++++++++++++++++++++++++++++++++++++
+ velocitty/shell.py  |  32 ++++--
+ velocitty/tab.py    |  65 +++++++++---
+ velocitty/window.py |   4 +-
+ 5 files changed, 329 insertions(+), 26 deletions(-)
+ create mode 100644 velocitty/host.py
+
+diff --git a/meson.build b/meson.build
+index 86df902..f1d2119 100644
+--- a/meson.build
++++ b/meson.build
+@@ -30,6 +30,7 @@ install_data(
+   'velocitty/custom_tab.py',
+   'velocitty/custom_tabs_page.py',
+   'velocitty/customize.py',
++  'velocitty/host.py',
+   'velocitty/palette.py',
+   'velocitty/preferences.py',
+   'velocitty/preview.py',
+diff --git a/velocitty/host.py b/velocitty/host.py
+new file mode 100644
+index 0000000..9962be6
+--- /dev/null
++++ b/velocitty/host.py
+@@ -0,0 +1,253 @@
++"""Running the shells on the host when the app itself is in a Flatpak sandbox.
++
++flatpak-spawn starts the shell on the host, with the terminal of the tab. The processes of the
++host can't be seen from the sandbox, so a small shell script, also on the host, tells what runs
++in each terminal and ends the shells of the tabs that are closed."""
++
++import functools
++import os
++import subprocess
++import sys
++import tempfile
++
++from gi.repository import GLib
++
++SPAWN = ["flatpak-spawn", "--host", "--directory=/"]
++
++# Prints the shell of the user, then the shells in /etc/shells that are installed
++INFO_SCRIPT = r"""
++shell=$(getent passwd "$(id -u)" 2>/dev/null)
++shell=${shell##*:}
++[ -x "$shell" ] || shell=$SHELL
++[ -x "$shell" ] || shell=/bin/sh
++echo "$shell"
++[ -r /etc/shells ] || exit 0
++while read -r line; do
++    case $line in /*) [ -x "$line" ] && echo "$line" ;; esac
++done < /etc/shells
++exit 0
++"""
++
++# Arguments: the file to write the PID to, the directory to start in, and the command
++START_SCRIPT = r"""
++echo $$ > "$1"
++cd "$2" 2>/dev/null || cd
++shift 2
++if ! command -v "$1" >/dev/null 2>&1; then
++    printf '%s: command not found\n' "$1"
++    read -r _
++    exit 127
++fi
++exec "$@"
++"""
++
++# Reads "ask PID" and "end PID" lines, PID being the one of a shell. The answer to "ask" is a line
++# with these, separated by tabs: the PID, the foreground process group, its effective user, its
++# name, the directory of the shell and the command line. It ends when the app does.
++HELPER_SCRIPT = r"""
++tab=$(printf '\t')
++newline='
++'
++# Sets $foreground and $started from /proc/PID/stat
++read_stat() {
++    foreground= started=
++    { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
++    set -- ${stat##*) }
++    foreground=$6
++    shift 9
++    shift 9
++    started=$2
++}
++end() {
++    read_stat "$1" || return
++    born=$started
++    [ "$foreground" -gt 1 ] && kill -HUP "-$foreground"
++    kill -HUP "$1"
++    sleep 1
++    # Give the shell some time to save its history. If it is still there, kill it for good
++    read_stat "$1" && [ "$started" = "$born" ] && kill -KILL "$1"
++}
++while read -r request pid; do
++    if [ "$request" = end ]; then
++        end "$pid" >/dev/null 2>&1 &
++        continue
++    fi
++    read_stat "$pid" || continue
++    name= user= folder=
++    { read -r name < "/proc/$foreground/comm"; } 2>/dev/null
++    { while read -r key real effective rest; do
++        [ "$key" = Uid: ] && user=$effective && break
++    done < "/proc/$foreground/status"; } 2>/dev/null
++    cd -P "/proc/$pid/cwd" 2>/dev/null && folder=$PWD
++    cd /
++    case $folder in *"$tab"*|*"$newline"*) folder= ;; esac
++    printf '%s\t%s\t%s\t%s\t%s\t' "$pid" "$foreground" "$user" "$name" "$folder"
++    [ "$foreground" = "$pid" ] || { tr '\000\n' '  ' < "/proc/$foreground/cmdline"; } 2>/dev/null
++    echo
++done
++"""
++
++
++@functools.lru_cache(maxsize=None)
++def _info():
++    """[the user's shell, the installed shells...] of the host, or None when not in Flatpak or not
++    allowed to run commands on the host."""
++    if not os.path.exists("/.flatpak-info"):
++        return None
++    try:
++        result = subprocess.run(SPAWN + ["sh", "-c", INFO_SCRIPT], stdin=subprocess.DEVNULL,
++                                capture_output=True, timeout=10, check=True)
++        lines = os.fsdecode(result.stdout).splitlines()
++        if lines:
++            return lines
++        error = "no answer"
++    except subprocess.CalledProcessError as failure:
++        error = failure.stderr.decode(errors="replace").strip()
++    except (OSError, subprocess.TimeoutExpired) as failure:
++        error = failure
++    print("velocitty: can't run commands on the host, the shells run in the sandbox: %s" % error,
++          file=sys.stderr)
++    return None
++
++
++def enabled():
++    return _info() is not None
++
++
++def default_shell():
++    return _info()[0]
++
++
++def shells():
++    return _info()[1:]
++
++
++def is_dir(path):
++    """os.path.isdir(), for a path of the host. The system folders of the host are elsewhere in
++    the sandbox, where those names are the ones of the runtime."""
++    if enabled() and path.startswith("/") and os.path.normpath(path).split("/")[1] in (
++            "usr", "etc", "bin", "sbin", "lib", "lib32", "lib64"):
++        return os.path.isdir("/run/host" + os.path.normpath(path))
++    return os.path.isdir(path)
++
++
++def shared_dir():
++    """A folder that has the same path in the sandbox and on the host."""
++    return os.path.join(GLib.get_user_runtime_dir(), "app", GLib.getenv("FLATPAK_ID"))
++
++
++class Session:
++    """The shell of one tab."""
++
++    def __init__(self):
++        handle, self.pid_file = tempfile.mkstemp(prefix="velocitty-", suffix=".pid", dir=shared_dir())
++        os.close(handle)
++        self.pid = None
++        self.folder = None   # the current directory of the shell
++
++    def argv(self, command, cwd, env):
++        """What to run in the sandbox to run this command on the host."""
++        return (SPAWN + ["--env=%s=%s" % item for item in env.items()]
++                + ["sh", "-c", START_SCRIPT, "velocitty", self.pid_file, cwd] + command)
++
++    def find_pid(self):
++        """The PID on the host. It is not known until the shell has started."""
++        if self.pid is None and self.pid_file is not None:
++            try:
++                with open(self.pid_file) as file:
++                    text = file.read()
++            except OSError:
++                text = ""
++            if text.endswith("\n"):
++                self.pid = int(text)
++                self.forget_file()
++        return self.pid
++
++    def forget_file(self):
++        if self.pid_file is not None:
++            try:
++                os.unlink(self.pid_file)
++            except OSError:
++                pass
++            self.pid_file = None
++
++    def ask(self, callback):
++        """Find what is in the foreground, and call callback(pgid, uid, name, command_line)."""
++        if self.find_pid() is not None:
++            _helper.ask(self, callback)
++
++    def end(self):
++        """Hang up the shell and what runs in it. Returns False if it is not known yet."""
++        known = self.find_pid() is not None
++        self.forget_file()
++        return known and _helper.send("end", self.pid)
++
++
++class Helper:
++    """The script on the host, shared by all the tabs."""
++
++    def __init__(self):
++        self.process = None
++        self.waiting = {}   # PID: (session, callback)
++        self.buffer = b""
++
++    def start(self):
++        try:
++            self.process = subprocess.Popen(SPAWN + ["sh", "-c", HELPER_SCRIPT], bufsize=0,
++                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++                                            stderr=subprocess.DEVNULL)
++        except OSError:
++            return False
++        self.buffer = b""
++        os.set_blocking(self.process.stdout.fileno(), False)
++        GLib.io_add_watch(self.process.stdout.fileno(), GLib.PRIORITY_DEFAULT,
++                          GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
++                          self.on_output, self.process)
++        return True
++
++    def send(self, request, pid):
++        if self.process is None and not self.start():
++            return False
++        try:
++            self.process.stdin.write(b"%s %d\n" % (request.encode(), pid))
++        except OSError:
++            return False   # it is gone, on_output cleans up
++        return True
++
++    def ask(self, session, callback):
++        self.waiting[session.pid] = (session, callback)
++        self.send("ask", session.pid)
++
++    def on_output(self, fd, condition, process):
++        try:
++            data = os.read(fd, 65536)
++        except BlockingIOError:
++            return GLib.SOURCE_CONTINUE
++        except OSError:
++            data = b""
++        if not data:
++            process.stdin.close()
++            process.stdout.close()
++            process.poll()
++            self.process = None   # started again when it is needed
++            self.waiting.clear()
++            return GLib.SOURCE_REMOVE
++        *lines, self.buffer = (self.buffer + data).split(b"\n")
++        for line in lines:
++            self.answer(line)
++        return GLib.SOURCE_CONTINUE
++
++    def answer(self, line):
++        fields = line.split(b"\t", 5)
++        try:
++            pid, pgid, uid = (int(field) for field in fields[:3])
++            name, folder, command_line = fields[3:]
++        except ValueError:
++            return   # the program ended while it was looked at
++        session, callback = self.waiting.pop(pid, (None, None))
++        if session is not None:
++            session.folder = os.fsdecode(folder) or None
++            callback(pgid, uid, name.decode(errors="replace"), command_line.decode(errors="replace").strip())
++
++
++_helper = Helper()
+diff --git a/velocitty/shell.py b/velocitty/shell.py
+index 619424a..18beb61 100644
+--- a/velocitty/shell.py
++++ b/velocitty/shell.py
+@@ -5,6 +5,8 @@ import socket
+ 
+ from gi.repository import GLib
+ 
++from velocitty import host
++
+ SHELLS = {"bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh"}
+ # Programs that give a session on another machine
+ REMOTE_CLIENTS = {"ssh", "mosh", "mosh-client", "sftp", "scp", "ftp", "lftp", "telnet"}
+@@ -41,7 +43,12 @@ def classify(pty, shell_pid):
+     comm = os.path.basename(_read_proc(pgid, "comm").decode(errors="replace").strip())
+     command_line = _read_proc(pgid, "cmdline").replace(b"\0", b" ").decode(errors="replace").strip()
+ 
+-    if _effective_uid(pgid) == 0 and os.getuid() != 0:
++    return session_kind(pgid, shell_pid, _effective_uid(pgid), comm, command_line)
++
++
++def session_kind(pgid, shell_pid, uid, comm, command_line):
++    """What classify returns, from what is known about the foreground process."""
++    if uid == 0 and os.getuid() != 0:
+         return "admin", command_line
+     if comm in REMOTE_CLIENTS:
+         return "remote", command_line
+@@ -57,14 +64,14 @@ def strip_local_host(title):
+     return title[len(prefix):].lstrip() if title.startswith(prefix) else title
+ 
+ 
+-def untrim_path(title, shell_pid):
++def untrim_path(title, shell_pid, folder=None):
+     """The prompt of bash, which the title follows, starts a path with ".../" (or "~/.../" inside
+     the home folder) when it trims it (PROMPT_DIRTRIM). The titles do their own shortening, so
+-    give back the whole path."""
++    give back the whole path. The folder is the one of the shell, when it is already known."""
+     if not title.startswith((".../", "~/.../")) or shell_pid is None:
+         return title
+     try:
+-        path = os.readlink("/proc/%d/cwd" % shell_pid)
++        path = folder or os.readlink("/proc/%d/cwd" % shell_pid)
+     except OSError:
+         return title
+     home = GLib.get_home_dir()
+@@ -76,7 +83,7 @@ def untrim_path(title, shell_pid):
+ def shorten_path(title, keep):
+     """The last folders of a path, which tell tabs apart better than its start does. A title
+     that is not a folder, or is short enough, is returned as it is, and so is any if keep is 0."""
+-    if not keep or not title.startswith(("/", "~")) or not os.path.isdir(os.path.expanduser(title)):
++    if not keep or not title.startswith(("/", "~")) or not host.is_dir(os.path.expanduser(title)):
+         return title
+     folders = [part for part in title.split("/") if part]
+     return title if len(folders) <= keep else "/".join(folders[-keep:])
+@@ -86,14 +93,17 @@ def installed_shells():
+     """The shells listed in /etc/shells that are installed, as (path, name),
+     one per name (it lists both /bin/bash and /usr/bin/bash on some systems)."""
+     shells, seen = [], set()
+-    try:
+-        with open("/etc/shells") as f:
+-            lines = f.read().splitlines()
+-    except OSError:
+-        return shells
++    if host.enabled():
++        lines = host.shells()
++    else:
++        try:
++            with open("/etc/shells") as f:
++                lines = [line for line in f.read().splitlines() if os.access(line.strip(), os.X_OK)]
++        except OSError:
++            return shells
+     for line in lines:
+         path = line.strip()
+-        if not path or path.startswith("#") or not os.access(path, os.X_OK):
++        if not path or path.startswith("#"):
+             continue
+         name = os.path.basename(path)
+         if name in seen or name in ("sh", "rbash", "nologin", "false", "git-shell"):
+diff --git a/velocitty/tab.py b/velocitty/tab.py
+index 85f27bf..9a2b428 100644
+--- a/velocitty/tab.py
++++ b/velocitty/tab.py
+@@ -11,10 +11,10 @@ gi.require_version("Vte", "3.91")
+ from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte
+ from xapp.util import l10n
+ 
+-from velocitty import GETTEXT_DOMAIN
++from velocitty import GETTEXT_DOMAIN, host
+ from velocitty.palette import rgba, terminal_colors
+ from velocitty.searchbar import SearchBar
+-from velocitty.shell import classify, shorten_path, strip_local_host, untrim_path
++from velocitty.shell import classify, session_kind, shorten_path, strip_local_host, untrim_path
+ 
+ _ = l10n(GETTEXT_DOMAIN)
+ 
+@@ -63,6 +63,8 @@ class TermTab(Gtk.Overlay):
+         self.command_line = ""
+         self.title = self.window_title = _("Terminal")   # in the tab bar, and in the headerbar
+         self.shell_pid = None
++        self.session = host.Session() if host.enabled() else None   # the shell is on the host
++        self.titled_folder = None
+         self.last_output = None
+         self.prompt_row = None
+         self.prompt_text = None
+@@ -121,11 +123,23 @@ class TermTab(Gtk.Overlay):
+         self.setup_actions()
+ 
+         self.pending_command = self.startup_command()
++        argv = command or self.shell_argv()
++        cwd = cwd or GLib.get_home_dir()
++        flags = Vte.PtyFlags.DEFAULT
+         env = ["%s=%s" % item for item in os.environ.items() if item[0] not in ("TERM", "PROMPT_DIRTRIM")]
+         env += ["TERM=xterm-256color", "COLORTERM=truecolor",
+                 "PROMPT_DIRTRIM=%d" % self.settings.get_int("prompt-folders")]
++        if self.session is not None:
++            argv = self.session.argv(argv, cwd, {
++                "TERM": "xterm-256color", "COLORTERM": "truecolor",
++                "PROMPT_DIRTRIM": self.settings.get_int("prompt-folders"),
++                "VTE_VERSION": Vte.get_major_version() * 10000 + Vte.get_minor_version() * 100
++                               + Vte.get_micro_version()})
++            cwd = "/"
++            # The terminal can only be the controlling one of a single session, the one on the host
++            flags = Vte.PtyFlags.NO_CTTY
+         self.terminal.spawn_async(
+-            Vte.PtyFlags.DEFAULT, cwd or GLib.get_home_dir(), command or self.shell_argv(), env,
++            flags, cwd, argv, env,
+             GLib.SpawnFlags.SEARCH_PATH_FROM_ENVP, None, None, -1, None, self.on_spawned)
+         GLib.timeout_add(500, self.poll)
+ 
+@@ -136,14 +150,18 @@ class TermTab(Gtk.Overlay):
+ 
+     def shell_argv(self):
+         shell = self.settings.get_string("shell")
+-        if not shell or not os.access(shell, os.X_OK):
++        if self.session is not None:
++            if shell not in host.shells():
++                shell = host.default_shell()
++        elif not shell or not os.access(shell, os.X_OK):
+             shell = os.environ.get("SHELL", "/bin/bash")
+         if self.pending_command and os.path.basename(shell) == "fish":
+             startup, self.pending_command = self.pending_command, ""
+             return [shell, "--init-command", startup]
+         if self.pending_command and os.path.basename(shell) == "bash":
+             startup, self.pending_command = self.pending_command, ""
+-            handle, path = tempfile.mkstemp(prefix="velocitty-", suffix=".rc", dir=GLib.get_user_runtime_dir())
++            directory = GLib.get_user_runtime_dir() if self.session is None else host.shared_dir()
++            handle, path = tempfile.mkstemp(prefix="velocitty-", suffix=".rc", dir=directory)
+             with os.fdopen(handle, "w") as rcfile:
+                 rcfile.write("rm -f %s\n" % shlex.quote(path))
+                 rcfile.write("[ -f ~/.bashrc ] && . ~/.bashrc\n")
+@@ -199,14 +217,15 @@ class TermTab(Gtk.Overlay):
+         reports a path on the other machine."""
+         uri = self.terminal.get_current_directory_uri()
+         if not uri:
+-            return None
++            # The host may not have vte.sh, which makes the shell report it
++            return self.session.folder if self.session is not None else None
+         try:
+-            path, host = GLib.filename_from_uri(uri)
++            path, hostname = GLib.filename_from_uri(uri)
+         except GLib.Error:
+             return None
+-        if host not in (None, "", "localhost", socket.gethostname()):
++        if hostname not in (None, "", "localhost", socket.gethostname()):
+             return None
+-        return path if os.path.isdir(path) else None
++        return path if host.is_dir(path) else None
+ 
+     # -- size indicator ----------------------------------------------------
+ 
+@@ -291,11 +310,16 @@ class TermTab(Gtk.Overlay):
+     def on_child_exited(self, terminal, status):
+         """This is called when the shell exited by itself, so its PID is already dead."""
+         self.shell_pid = None
++        if self.session is not None:
++            self.session.forget_file()
+         self.shell_exited = True
+         self.window.close_tab(self)
+ 
+     def hangup(self):
+         """This is called when we manually close a tab or a window."""
++        if self.session is not None and self.shell_pid and self.session.end():
++            self.shell_pid = None
++            return
+         pty = self.terminal.get_pty()
+         if pty is not None:
+             # Kill whatever is running in the shell
+@@ -373,12 +397,24 @@ class TermTab(Gtk.Overlay):
+             self.orphan_polls += 1
+             return GLib.SOURCE_REMOVE if self.orphan_polls > ORPHAN_POLLS else GLib.SOURCE_CONTINUE
+         self.orphan_polls = 0
+-        state = classify(self.terminal.get_pty(), self.shell_pid)
++        if self.session is None:
++            self.set_state(classify(self.terminal.get_pty(), self.shell_pid))
++        elif self.shell_pid:
++            self.session.ask(self.on_host_state)
++        return GLib.SOURCE_CONTINUE
++
++    def on_host_state(self, pgid, uid, comm, command_line):
++        if self.shell_pid and self.get_root() is not None:
++            self.set_state(session_kind(pgid, self.session.pid, uid, comm, command_line))
++            if self.session.folder != self.titled_folder:
++                self.titled_folder = self.session.folder   # the title came before the folder was known
++                self.update_title()
++
++    def set_state(self, state):
+         if state != (self.kind, self.command_line):
+             self.kind, self.command_line = state
+             self.update_title()
+             self.window.refresh()
+-        return GLib.SOURCE_CONTINUE
+ 
+     # -- title -------------------------------------------------------------
+ 
+@@ -400,7 +436,10 @@ class TermTab(Gtk.Overlay):
+         shortened to its last folders, as many as the settings say."""
+         shown = strip_local_host(self.terminal.get_window_title() or _("Terminal"))
+         if self.kind in ("idle", "active"):
+-            shown = untrim_path(shown, self.shell_pid)
++            if self.session is None:
++                shown = untrim_path(shown, self.shell_pid)
++            elif self.session.folder:
++                shown = untrim_path(shown, self.session.pid, self.session.folder)
+         suffix = " — " + self.command_line if self.kind == "active" and self.command_line else ""
+         self.auto_title = shown + suffix
+         self.title = self.custom_title or shorten_path(shown, self.settings.get_int("tab-folders")) + suffix
+@@ -416,7 +455,7 @@ class TermTab(Gtk.Overlay):
+         if not paths:
+             return False
+         text = " ".join("'%s'" % path.replace("'", "'\\''") for path in paths)
+-        if len(paths) == 1 and os.path.isdir(paths[0]) and self.prompt_is_empty():
++        if len(paths) == 1 and host.is_dir(paths[0]) and self.prompt_is_empty():
+             text = "cd " + text
+         self.terminal.paste_text(text)
+         self.terminal.grab_focus()
+diff --git a/velocitty/window.py b/velocitty/window.py
+index 141d0b1..42f3951 100644
+--- a/velocitty/window.py
++++ b/velocitty/window.py
+@@ -8,7 +8,7 @@ gi.require_version("Adw", "1")
+ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+ from xapp.util import l10n
+ 
+-from velocitty import GETTEXT_DOMAIN
++from velocitty import GETTEXT_DOMAIN, host
+ from velocitty.custom_tabs_page import CustomTabsPage
+ from velocitty.customize import CustomizePopover
+ from velocitty.palette import CUSTOM_CLASSES, STATES
+@@ -31,7 +31,7 @@ def walk(widget):
+ def existing_directory(path):
+     """The directory itself, else the nearest parent that still exists, else home."""
+     while path and path != os.sep:
+-        if os.path.isdir(path):
++        if host.is_dir(path):
+             return path
+         path = os.path.dirname(path)
+     return GLib.get_home_dir()
+-- 
+2.56.1
+
